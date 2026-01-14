@@ -3,12 +3,23 @@ from features import sales_performance, sales_forecasting, churn, fraud
 from features import customer_behaviours;
 from features import delivery;
 from features import geographic_insight;
+import time
 
 st.set_page_config(
     page_title="Business Intelligence Dashboard",
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+if st.sidebar.button("🔄 Data Refresh"):
+    st.cache_data.clear()
+    st.cache_resource.clear()
+
+    churn.load_churn_assets(force_refresh=True)
+
+    st.sidebar.success("All data refreshed! Reloading...")
+    time.sleep(1)
+    st.rerun()
 
 tab_names = [
     "Sales Performance", 

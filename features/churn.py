@@ -156,20 +156,30 @@ def train_churn_model(df):
     return model, explainer, data
 
 @st.cache_resource(ttl=3600)
-def load_churn_assets():
+def load_churn_assets(force_refresh=False):
     try:
         client = storage.Client.from_service_account_info(
             st.secrets["gcp_service_account"]
         )
         bucket = client.bucket(MODEL_BUCKET)
+
+        # Xóa file cũ nếu force_refresh = True
+        if force_refresh:
+            for p in MODEL_PATHS.values():
+                blob = bucket.blob(p)
+                if blob.exists():
+                    blob.delete()
+
         blobs_exist = all(bucket.blob(p).exists() for p in MODEL_PATHS.values())
+        
         if blobs_exist:
-    
+            # Tải model/explainer/features từ GCS
             def download(blob_name):
                 blob = bucket.blob(blob_name)
                 tmp = tempfile.NamedTemporaryFile(delete=False)
                 blob.download_to_filename(tmp.name)
                 return tmp.name
+
             model_path = download(MODEL_PATHS["model"])
             explainer_path = download(MODEL_PATHS["explainer"])
             features_path = download(MODEL_PATHS["features"])
@@ -182,15 +192,67 @@ def load_churn_assets():
         else:
             df_raw = load_raw_data()
             model, explainer, df = train_churn_model(df_raw)
+
         return model, explainer, df
     except Exception as e:
-        st.error(f"Không load được model Churn: {e}")
+        st.error(f"Cannot load churn model: {e}")
         st.stop()
+
+
 
 def render_churn_prediction(container):
     with container:
         st.markdown("# Customer Churn Prediction")
         model, explainer, df = load_churn_assets()
+        st.markdown("## 📊 Overall Churn Overview")
+
+        churn_rate = df['churn'].mean()
+
+        colA, colB, colC = st.columns(3)
+        colA.metric("Total Customers", f"{len(df):,}")
+        colB.metric("Churn Rate", f"{churn_rate:.1%}")
+
+        # # Optional: tính AUC chung
+        # try:
+        #     X_all = df.drop(columns=["customer_unique_id", "churn"], errors="ignore")
+        #     y_all = df["churn"]
+        #     pred_all = model.predict(X_all)
+        #     auc_full = roc_auc_score(y_all, pred_all)
+        #     colC.metric("Model AUC", f"{auc_full:.3f}")
+        # except:
+        #     colC.metric("Model AUC", "N/A")
+
+        # --- GLOBAL SHAP IMPORTANCE ---
+        st.markdown("### 🔥 Top 5 Global Churn Drivers")
+        try:
+            X_all = df.drop(columns=["customer_unique_id", "churn"], errors="ignore")
+            shap_values_global = explainer.shap_values(X_all)
+
+            if isinstance(shap_values_global, list):
+                shap_vals = shap_values_global[1] 
+            else:
+                shap_vals = shap_values_global
+
+            mean_abs_shap = np.abs(shap_vals).mean(axis=0)
+
+            global_shap_df = pd.DataFrame({
+                'feature': X_all.columns,
+                'importance': mean_abs_shap
+            }).sort_values('importance', ascending=False).head(5)
+
+            fig_global = px.bar(
+                global_shap_df,
+                x='importance',
+                y='feature',
+                orientation='h',
+                title='Top 5 Most Important Features Driving Churn',
+                color='importance',
+                color_continuous_scale='RdBu'
+            )
+            fig_global.update_layout(height=350, yaxis={'categoryorder':'total ascending'})
+            st.plotly_chart(fig_global, use_container_width=True)
+        except Exception as e:
+            st.error(f"Cannot compute global SHAP importance: {e}")
         col1, col2 = st.columns([3, 1])
         with col1:
             query = st.text_input("Search Customer ID", placeholder="e.g. 8d9, abc, 123")
@@ -239,34 +301,46 @@ def render_churn_prediction(container):
         st.write(f"**Recency**: {int(row.get('recency', 0))} days")
         st.write(f"**Total spent**: R${row.get('total_spent', 0):,.0f}")
 
-        st.markdown("### Top drivers of churn risk")
+        st.markdown("### Top drivers **increasing** churn risk")
         try:
 
             shap_values = explainer.shap_values(X)
+
             if isinstance(shap_values, list):
                 shap_vals = shap_values[1][0] 
             else:
                 shap_vals = shap_values[0]
 
+            # Chỉ giữ các SHAP_VALUE DƯƠNG (tăng churn)
             shap_df = pd.DataFrame({
                 'feature': X.columns,
                 'shap_value': shap_vals
-            }).sort_values('shap_value', key=abs, ascending=False).head(10)  
+            })
 
-            # Vẽ bar chart trực quan
-            fig = px.bar(
-                shap_df,
-                x='shap_value',
-                y='feature',
-                orientation='h',
-                color='shap_value',
-                color_continuous_scale='RdBu',
-                title='Top Drivers of Churn Risk',
-                labels={'shap_value': 'SHAP Value', 'feature': 'Feature'}
-            )
-            fig.update_layout(yaxis={'categoryorder':'total ascending'}, height=400)
-            st.plotly_chart(fig, use_container_width=True)
+            shap_df = shap_df[shap_df['shap_value'] > 0]    # chỉ lấy nguyên nhân làm tăng churn  
+            shap_df = shap_df.sort_values('shap_value', ascending=False).head(10)
+
+            # Nếu không có nguyên nhân nào góp phần tăng churn
+            if shap_df.empty:
+                st.info("No factors are increasing churn risk for this customer.")
+            else:
+                fig = px.bar(
+                    shap_df,
+                    x='shap_value',
+                    y='feature',
+                    orientation='h',
+                    color='shap_value',
+                    color_continuous_scale='Reds',
+                    title='Top Positive SHAP Contributions (Factors Increasing Churn)',
+                    labels={'shap_value': 'SHAP Value', 'feature': 'Feature'}
+                )
+                fig.update_layout(
+                    yaxis={'categoryorder': 'total ascending'},
+                    height=400
+                )
+                st.plotly_chart(fig, use_container_width=True)
 
         except Exception as e:
             st.error(f"Cannot compute SHAP visualization: {e}")
+
 

@@ -1,13 +1,7 @@
 # features/fraud.py
-import os
 import streamlit as st
+from helpers.gcs_loader import load_parquet_from_gcs
 import pandas as pd
-import tempfile
-from google.cloud import storage
-
-MODEL_BUCKET = "bdabi-group7"
-FRAUD_BLOB = "models/fraud_candidates.parquet"
-RAW_BLOB = "preprocessed/preprocessed.parquet"
 
 def generate_fraud_data(df: pd.DataFrame):
     df['order_value'] = df['payment_value']
@@ -43,56 +37,62 @@ def generate_fraud_data(df: pd.DataFrame):
     )
     return fraud
 
-@st.cache_resource(ttl=3600)
-def load_fraud_data():
-    client = storage.Client.from_service_account_info(
-        st.secrets["gcp_service_account"]
-    )
-    bucket = client.bucket(MODEL_BUCKET)
-    blob = bucket.blob(FRAUD_BLOB)
-
-    if blob.exists():
-  
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".parquet")
-        blob.download_to_filename(tmp.name)
-        df = pd.read_parquet(tmp.name)
-        tmp.close()
-        os.unlink(tmp.name)
-        return df
-    else:
-    
-        st.info("Fraud dataset not found → generating from raw data...")
-        tmp_raw = tempfile.NamedTemporaryFile(delete=False, suffix=".parquet")
-        bucket.blob(RAW_BLOB).download_to_filename(tmp_raw.name)
-        df_raw = pd.read_parquet(tmp_raw.name)
-        tmp_raw.close()
-        os.unlink(tmp_raw.name)
-
-        df_fraud = generate_fraud_data(df_raw)
-
-        tmp_save = tempfile.NamedTemporaryFile(delete=False, suffix=".parquet")
-        df_fraud.to_parquet(tmp_save.name, index=False)
-        bucket.blob(FRAUD_BLOB).upload_from_filename(tmp_save.name)
-        tmp_save.close()
-        os.unlink(tmp_save.name)
-
-        return df_fraud
-
 def render_fraud_detection(container):
+    df_raw = load_parquet_from_gcs(
+        bucket_name="bdabi-group7",
+        blob_name="preprocessed/preprocessed.parquet"
+    )
+    df_fraud = generate_fraud_data(df_raw)
+
     with container:
         st.title("Fraud & Anomaly Order Detection")
-        df = load_fraud_data()
+        st.metric("Total Fraud Cases", f"{len(df_fraud):,}")
 
-        st.metric("Total Fraud Cases", f"{len(df):,}")
+        st.markdown("### 🔍 Search Customer")
+        search_query = st.text_input("Search customer ID", placeholder="e.g. 7da1, abc, 123")
+
+        if search_query:
+            matches = df_fraud[
+                df_fraud["customer_unique_id"].astype(str)
+                .str.contains(search_query, case=False, na=False)
+            ].head(20)
+
+            if matches.empty:
+                st.warning("❌ No matching customers found.")
+            else:
+                selected_cid = st.selectbox(
+                    "Select customer",
+                    matches["customer_unique_id"].unique()
+                )
+
+                cust_rows = df_fraud[df_fraud["customer_unique_id"] == selected_cid]
+
+                st.markdown("### 🧾 Fraud Details for Selected Customer")
+                st.dataframe(
+                    cust_rows[[
+                        "order_id", "order_value_current", "order_value_first",
+                        "value_ratio", "different_zip", "risk_level"
+                    ]],
+                    use_container_width=True
+                )
+                st.info(
+                    f"**Total suspicious orders** for `{selected_cid}`: **{len(cust_rows)}**"
+                )
+
         st.markdown("### Top 20 Most Suspicious Orders")
-        if not df.empty:
-            top20 = df.nlargest(20, "value_ratio")[[
+        if not df_fraud.empty:
+            top20 = df_fraud.nlargest(20, "value_ratio")[[
                 'order_id', 'customer_unique_id',
                 'order_value_current', 'order_value_first',
                 'value_ratio', 'different_zip', 'risk_level'
             ]]
             st.dataframe(top20, use_container_width=True)
-            csv = df.to_csv(index=False)
-            st.download_button("Download full fraud dataset", csv, "fraud_cases.csv", "text/csv")
+            csv_data = df_fraud.to_csv(index=False)
+            st.download_button(
+                label="Download Full Fraud Dataset",
+                data=csv_data,
+                file_name="fraud_cases.csv",
+                mime="text/csv"
+            )
         else:
             st.warning("No fraud cases found")
